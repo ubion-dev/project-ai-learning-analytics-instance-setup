@@ -79,7 +79,16 @@ class JobStore:
         return self.paths.runs / run_id
 
     def load(self, run_id):
-        value = json.loads((self.directory(run_id) / 'result.json').read_text())
+        directory = self.directory(run_id)
+        record = directory / 'result.json'
+        if directory.is_dir() and not record.exists() and not record.is_symlink():
+            # submit() writes this file before it starts a unit, so a directory
+            # without it is an accepted request that never began to run.
+            started = datetime.strptime(run_id[:16], '%Y%m%dT%H%M%SZ').replace(tzinfo=timezone.utc)
+            return dict(run_id=run_id, operation='setup', state='interrupted', version=None, release=None,
+                        boot_id=None, unit=None, started_at=started.isoformat(), finished_at=None, stages=[],
+                        reason='접수 중 중단되어 결과 기록이 없습니다. 작업은 시작되지 않았습니다. 계획을 확인한 뒤 다시 실행하세요.')
+        value = json.loads(record.read_text())
         if value.get('state') in {'queued', 'running'}:
             if value['boot_id'] != boot_id(self.paths):
                 value = dict(value, state='interrupted', reason='부팅이 바뀌었습니다. 다시 적용하기 전에 계획을 확인하세요.')

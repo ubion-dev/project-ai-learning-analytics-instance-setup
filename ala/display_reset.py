@@ -697,7 +697,23 @@ def recover_all(*,paths=None,host=None):
         _disable_retry(store)
         return 0
     for value in values:
-        if value.get('automatic_recovery_attempted'):
+        # A recorded failure needs an explicit retry. A recovery cut off by
+        # another power loss recorded no result, so a later boot resumes it.
+        if value.get('automatic_recovery_attempted') and (
+                value['state']=='recovery_required' or value.get('owner_boot_id')==store.runtime.boot_id()):
+            # Only this single-instance service runs here, so an attempt left in
+            # this boot has died. Record it before the timer is disabled: without
+            # a timer, a later boot could not resume it after the login.
+            if value['state']!='recovery_required':
+                try:
+                    with change_lock(store.paths,blocking=True):
+                        latest=store.load(value['operation_id'])
+                        if latest['state'] not in TERMINAL:
+                            latest.update(state='recovery_required',reason='초기화 복구가 결과 없이 종료됐습니다.',
+                                          next_action='로그·연결 상태 확인 후 초기화 작업 복구를 요청하세요.')
+                            store.save(latest)
+                except (OSError,ValueError,RuntimeError):
+                    pass
             failed=True
             continue
         owner=_owner(store,value)
@@ -712,7 +728,13 @@ def recover_all(*,paths=None,host=None):
         except (OSError,ValueError,RuntimeError):
             failed=True
     if failed:
-        _disable_retry(store)
+        # Stop polling only when every failure is durable and can be retried by a
+        # person. An unsaved result or unknown owner is checked again instead.
+        try:
+            if all(v['state']=='recovery_required' for v in store.pending()):
+                _disable_retry(store)
+        except (OSError,ValueError,RuntimeError,KeyError,TypeError):
+            pass
     return 1 if failed else 0
 
 

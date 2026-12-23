@@ -514,3 +514,95 @@ def test_readiness_failure_names_the_target_that_was_not_ready(fixture):
     assert result['current_target']==stuck[0]
     assert result['results'][stuck[0]]=={'state':'unknown'}
     assert result['next_action'].startswith(stuck[0])
+
+
+@pytest.mark.parametrize('point',['_materialize','_wait_session'])
+@pytest.mark.parametrize('explicit',[False,True])
+def test_recovery_cut_off_by_another_power_loss_resumes_on_next_boot(fixture,monkeypatch,point,explicit):
+    request=submit(fixture)
+    paths,host,*_=fixture
+    store=reset.Store(paths,host)
+    boot=paths.at('/proc/sys/kernel/random/boot_id')
+    def power_loss(*_,**__): raise KeyboardInterrupt
+    control,_=controller(fixture)
+    with monkeypatch.context() as patch:
+        patch.setattr(reset,'_materialize',power_loss)
+        with pytest.raises(KeyboardInterrupt):
+            execute(fixture,request['operation_id'],control=control)
+    boot.write_text('boot-two'); host.units.clear()
+    monkeypatch.setattr(screens,'inspect_session',lambda *_:'pending')
+    if explicit:
+        # An operator retry starts from a recorded failure.
+        value=store.load(request['operation_id']); value['state']='recovery_required'; store.save(value)
+    with monkeypatch.context() as patch:
+        patch.setattr(reset,point,power_loss)
+        with pytest.raises(KeyboardInterrupt):
+            reset.recover_all(paths=paths,host=host)
+    host.calls=[]
+    boot.write_text('boot-three')
+    assert reset.recover_all(paths=paths,host=host)==0
+    assert store.load(request['operation_id'])['phase']=='waiting_session'
+    # The timer that resumes after the login must still be enabled.
+    assert not any(c[:2]==['systemctl','disable'] for c in host.calls)
+    monkeypatch.setattr(screens,'inspect_session',lambda *_:'ok')
+    assert execute(fixture,request['operation_id'],control=control,recovering=True)['state']=='completed'
+
+
+def test_recovery_process_death_is_recorded_for_an_explicit_retry(fixture,monkeypatch):
+    request=submit(fixture)
+    paths,host,_,_,_,_,releases,_=fixture
+    store=reset.Store(paths,host)
+    boot=paths.at('/proc/sys/kernel/random/boot_id')
+    def died(*_,**__): raise KeyboardInterrupt
+    boot.write_text('boot-two'); host.units.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(reset,'_materialize',died)
+        with pytest.raises(KeyboardInterrupt):
+            reset.recover_all(paths=paths,host=host)
+    assert reset.recover_all(paths=paths,host=host)==1
+    for name in ('boot-two','boot-three'):
+        boot.write_text(name)
+        assert reset.recover_all(paths=paths,host=host)==1
+        assert reset.status(paths=paths,host=host)['state']=='recovery_required'
+    host.calls=[]
+    reset.recover(request['operation_id'],release=releases[1],paths=paths,host=host)
+    assert ['systemctl','enable','--now','ala-display-reset-recover.timer'] in host.calls
+
+
+@pytest.mark.parametrize('problem',['unsaved','unknown-owner'])
+def test_timer_stays_until_a_recovery_failure_is_recorded(fixture,monkeypatch,problem):
+    request=submit(fixture)
+    paths,host,*_=fixture
+    store=reset.Store(paths,host)
+    disabled=lambda: any(c[:3]==['systemctl','disable','--now'] for c in host.calls)
+    host.calls=[]
+    with monkeypatch.context() as patch:
+        if problem=='unknown-owner':
+            patch.setattr(host,'query_code',1)
+        else:
+            paths.at('/proc/sys/kernel/random/boot_id').write_text('boot-two'); host.units.clear()
+            original=reset.Store.save
+            def full(self,value):
+                if value['state']=='recovery_required' or value['decision']: raise OSError('synthetic full disk')
+                original(self,value)
+            patch.setattr(reset.Store,'save',full)
+        for _ in range(2):
+            assert reset.recover_all(paths=paths,host=host)==1
+        assert not disabled()
+    if problem=='unsaved':
+        assert reset.recover_all(paths=paths,host=host)==1
+        assert store.load(request['operation_id'])['state']=='recovery_required' and disabled()
+
+
+def test_recorded_recovery_failure_is_not_retried_after_reboot(fixture):
+    request=submit(fixture)
+    paths,host,*_=fixture
+    store=reset.Store(paths,host)
+    value=store.load(request['operation_id'])
+    value.update(state='recovery_required',owner_unit='ala-display-reset-recover.service',
+                 owner_boot_id=value['boot_id'],automatic_recovery_attempted=True)
+    store.save(value)
+    paths.at('/proc/sys/kernel/random/boot_id').write_text('next-synthetic-boot')
+    before=store.path(value['operation_id']).read_bytes()
+    assert reset.recover_all(paths=paths,host=host)==1
+    assert store.path(value['operation_id']).read_bytes()==before

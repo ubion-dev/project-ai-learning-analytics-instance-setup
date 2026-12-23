@@ -154,3 +154,110 @@ def test_invalid_profile_write_preserves_existing_saved_profile(saved_trial):
     invalid = store.read(); invalid['outputs'][0]['scale'] = float('nan')
     with pytest.raises(ValueError): store.write(invalid)
     assert store.path.read_bytes() == before
+
+
+def interrupted(trial, persistent):
+    paths, host, desktop, _ = trial
+    request = deepcopy(read_settings(desktop.raw)['edit_template'])
+    first, second = request['outputs']
+    first['x'], second['x'] = second['x'], first['x']
+    value = change.submit(request, release='/opt/ala/releases/0.1.0rc31', paths=paths, host=host, persistent=persistent)
+    def power_loss(_): raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        change.run_worker(value['operation_id'], paths=paths, host=host, sleep=power_loss)
+    return value
+
+
+@pytest.mark.parametrize('persistent', [True, False])
+def test_power_loss_during_second_trial_still_restores_saved_profile(saved_trial, monkeypatch, persistent):
+    paths, host, desktop, _ = saved_trial
+    save(saved_trial)
+    before = profiles.Profiles(paths).path.read_bytes()
+    interrupted(saved_trial, persistent)
+    desktop.raw = current_state(2)
+    desktop.session = '00000000-0000-0000-0000-000000000002'
+    paths.at('/proc/sys/kernel/random/boot_id').write_text('next-synthetic-boot')
+    monkeypatch.setattr(host, 'run', lambda argv, **_: Command(0, 'LoadState=not-found\n'))
+    value = profiles.restore(release='/opt/ala/releases/0.1.0rc31', paths=paths, host=host)
+    assert value['state'] == 'queued'
+    assert change.run_worker(value['operation_id'], paths=paths, host=host)['state'] == 'confirmed'
+    assert desktop.raw[2][0][0] == 1920 and profiles.Profiles(paths).path.read_bytes() == before
+
+
+def test_reboot_closes_trial_without_touching_layout_or_needing_a_login(saved_trial, monkeypatch):
+    paths, host, desktop, _ = saved_trial
+    value = interrupted(saved_trial, False)
+    paths.at('/proc/sys/kernel/random/boot_id').write_text('next-synthetic-boot')
+    calls = len(desktop.calls)
+    monkeypatch.setattr(change, '_observe', lambda *_: pytest.fail('no graphical session is needed'))
+    assert change.recover(value['operation_id'], paths=paths, host=host)['state'] == 'rolled_back'
+    assert len(desktop.calls) == calls
+    with change.change_lock(paths): pass
+
+
+def test_reboot_after_profile_write_restores_the_previous_profile(saved_trial, monkeypatch):
+    paths, host, desktop, _ = saved_trial
+    save(saved_trial)
+    before = profiles.Profiles(paths).path.read_bytes()
+    request = deepcopy(read_settings(desktop.raw)['edit_template'])
+    request['outputs'][0]['x'], request['outputs'][1]['x'] = 0, 1920
+    value = change.submit(request, release='/opt/ala/releases/0.1.0rc31', paths=paths, host=host, persistent=True)
+    original = profiles.save_confirmed
+    def power_loss(store, record):
+        original(store, record)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(profiles, 'save_confirmed', power_loss)
+    def confirm(seconds):
+        change.decide(value['operation_id'], 'confirm', paths=paths)
+    with pytest.raises(KeyboardInterrupt):
+        change.run_worker(value['operation_id'], paths=paths, host=host, sleep=confirm)
+    assert profiles.Profiles(paths).path.read_bytes() != before
+    paths.at('/proc/sys/kernel/random/boot_id').write_text('next-synthetic-boot')
+    assert change.recover(value['operation_id'], paths=paths, host=host)['state'] == 'rolled_back'
+    assert profiles.Profiles(paths).path.read_bytes() == before
+
+
+def test_same_boot_external_change_is_still_not_overwritten(saved_trial):
+    paths, host, desktop, _ = saved_trial
+    value = interrupted(saved_trial, False)
+    desktop.raw[0] += 1
+    desktop.raw[2][0][0], desktop.raw[2][1][0] = 0, 1920
+    desktop.raw[2][1][1] = 40
+    calls = len(desktop.calls)
+    assert change.recover(value['operation_id'], paths=paths, host=host)['state'] == 'recovery_required'
+    assert len(desktop.calls) == calls
+
+
+def test_late_monitor_is_restored_once_and_then_left_to_the_person(saved_trial):
+    paths, host, desktop, _ = saved_trial
+    save(saved_trial)
+    release = '/opt/ala/releases/0.1.0rc31'
+    restore = lambda: profiles.restore(release=release, paths=paths, host=host)
+    missing = current_state(2)
+    missing[1].pop(); missing[2].pop(); missing[2][0][4] = True
+    desktop.raw = missing
+    desktop.session = '00000000-0000-0000-0000-000000000002'
+    paths.at('/proc/sys/kernel/random/boot_id').write_text('next-synthetic-boot')
+    assert {restore()['state'] for _ in range(3)} == {'blocked'}
+    desktop.raw = current_state(2)
+    value = restore()
+    assert value['state'] == 'queued'
+    assert change.run_worker(value['operation_id'], paths=paths, host=host)['state'] == 'confirmed'
+    assert desktop.raw[2][0][0] == 1920
+    # Applied in this login: neither a manual layout nor another reconnect is fought.
+    count = len(desktop.calls)
+    for raw in (current_state(2), missing, current_state(2)):
+        desktop.raw = raw
+        assert restore()['state'] == 'applied'
+    assert len(desktop.calls) == count
+
+
+def test_blocked_profile_is_not_retried_while_the_same_monitors_stay(saved_trial):
+    paths, host, desktop, _ = saved_trial
+    save(saved_trial)
+    desktop.raw = current_state(2)
+    desktop.raw[2][0][3] = 1
+    desktop.session = '00000000-0000-0000-0000-000000000002'
+    assert profiles.restore(release='/opt/ala/releases/0.1.0rc31', paths=paths, host=host)['state'] == 'blocked'
+    desktop.raw = current_state(2)
+    assert profiles.restore(release='/opt/ala/releases/0.1.0rc31', paths=paths, host=host)['state'] == 'blocked'

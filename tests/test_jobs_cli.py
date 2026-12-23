@@ -368,3 +368,28 @@ def test_worker_finishing_between_record_and_unit_reads_is_not_interrupted(store
         return Command(0,'ActiveState=inactive\nLoadState=loaded\n','')
     store.host.run=finished
     assert store.load(job['run_id'])['state']=='completed'
+
+
+
+def test_request_cut_off_before_its_record_is_visible_and_does_not_block(store):
+    run_id='20261029T010101Z-deadbeef'
+    directory=store.directory(run_id); directory.mkdir(parents=True)
+    (directory/'config.json').write_text('{}')
+    rows=store.list()
+    assert [row['run_id'] for row in rows]==[run_id]
+    assert rows[0]['state']=='interrupted' and '시작되지 않았습니다' in rows[0]['reason']
+    assert rows[0]['started_at']=='2026-10-29T01:01:01+00:00'
+    assert not (directory/'result.json').exists()
+    assert store.submit(Config(user='user'),Path('/release'),Path('/python'))['state']=='queued'
+
+
+def test_unreadable_or_unknown_run_record_is_still_an_error(store):
+    with pytest.raises(FileNotFoundError):
+        store.load('20261029T010101Z-deadbeef')
+    directory=store.directory('20261029T010101Z-deadbeef'); directory.mkdir(parents=True)
+    (directory/'result.json').write_text('')
+    with pytest.raises(ValueError):
+        store.list()
+    (directory/'result.json').unlink(); (directory/'result.json').symlink_to(directory/'missing')
+    with pytest.raises(OSError):
+        store.list()

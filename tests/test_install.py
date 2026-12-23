@@ -255,6 +255,13 @@ def test_previous_boot_interrupted_job_does_not_block_update(installation):
     assert result.returncode == 0, result.stderr
 
 
+def test_request_cut_off_before_its_record_does_not_block_update(installation):
+    bundle, _ = installation.bundle()
+    (installation.root / 'var/lib/ala/runs/20261029T010101Z-deadbeef').mkdir(parents=True)
+    result = installation.install(bundle)
+    assert result.returncode == 0, result.stderr
+
+
 def test_installer_rejects_unrelated_command_and_external_current(installation):
     bundle, _ = installation.bundle()
     installation.launcher.parent.mkdir(parents=True)
