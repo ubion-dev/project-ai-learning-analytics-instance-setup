@@ -255,12 +255,19 @@ def _same_config(store, value):
 def _rollback(store, value):
     config = Config.from_dict(value['backup']['config'])
     try:
-        settings, session = _observe(store, config)
-        before = _signature(value['backup']['settings'])
-        if _signature(settings) == before:
+        # Trials use Mutter's temporary method only, so a reboot has already
+        # discarded the layout this journal protects. Nothing is left to undo,
+        # and the new session's layout must not be compared with or replaced by it.
+        rebooted = value['boot_id'] != boot_id(store.paths)
+        if not rebooted:
+            settings, session = _observe(store, config)
+            before = _signature(value['backup']['settings'])
+        if rebooted:
+            value.update(state='rolled_back', reason='재부팅으로 임시 배치가 해제되어 시험을 종료했습니다. 현재 배치는 변경하지 않았습니다.')
+        elif _signature(settings) == before:
             value.update(state='rolled_back', reason='현재 출력이 적용 전 배치와 일치합니다.')
         else:
-            if (not _same_config(store, value) or value['boot_id'] != boot_id(store.paths)
+            if (not _same_config(store, value)
                     or session != value['session'] or _signature(settings) != _planned(value['plan'])
                     or (value.get('applied_revision') and settings['revision'] != value['applied_revision'])):
                 raise RuntimeError('세션·구성 또는 외부 배치 변경을 덮어쓰지 않습니다.')

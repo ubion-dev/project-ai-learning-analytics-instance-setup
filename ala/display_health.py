@@ -262,6 +262,9 @@ class Supervisor:
         self.allowed_reload_urls = {config.url}
         self.managed_navigation = False
         self.observed_document_url = None
+        # The page moved itself to a document ala did not request. It stays on
+        # screen, but is never reported healthy or matching the configuration.
+        self.foreign_document = False
         self.value = {'state': 'waiting_site', 'browser_pid': None, 'supervisor_pid': os.getpid(),
                       'target_id': self.target_id, 'config_revision': config_revision, 'run_nonce': self.run_nonce,
                       'control': None,
@@ -413,7 +416,7 @@ class Supervisor:
                 self._finish_control(False)
                 return
             self.loader = self.request = None
-            self.document_ok = self.loaded = False
+            self.document_ok = self.loaded = self.foreign_document = False
             self.navigating = self.managed_navigation = True
             self.observed_document_url = self.config.url
             self.deadline = self.monotonic() + NAVIGATION_TIMEOUT
@@ -426,7 +429,7 @@ class Supervisor:
         if url != RECOVERY_URL:
             self.loader = result['loaderId']
             self.request = None
-            self.document_ok = self.loaded = False
+            self.document_ok = self.loaded = self.foreign_document = False
             self.navigating = True
             self.managed_navigation = True
             self.observed_document_url = self.config.url
@@ -459,8 +462,9 @@ class Supervisor:
         if self._control is not None:
             self._finish_control(False)
         self.had_outage = True
-        was_displaying = self.value['target_matches_config'] or self.navigating
+        was_displaying = self.value['target_matches_config'] or self.navigating or self.foreign_document
         self.navigating = False
+        self.foreign_document = False
         self.managed_navigation = False
         self.observed_document_url = None
         self.loader = self.request = self.deadline = None
@@ -471,6 +475,15 @@ class Supervisor:
         if was_displaying:
             self._navigate(RECOVERY_URL)
         self._save()
+
+    def _enter_foreign_document(self):
+        if self._control is not None:
+            self._finish_control(False)
+        self.foreign_document = True
+        self.managed_navigation = False
+        self.value.update(state='recovering', target_matches_config=False,
+                          reason='사이트가 설정한 주소와 다른 문서로 이동했습니다. 현재 화면을 유지합니다.',
+                          next_action='의도한 이동이면 최종 주소를 사이트 주소로 저장·적용하세요. 로그인 만료인지도 확인하세요.')
 
     def probe(self):
         if self.config.url is None:
@@ -483,7 +496,8 @@ class Supervisor:
             self.value['consecutive_failures'] = 0
             self.successes += 1
             required = SUCCESSES if self.had_outage else 1
-            if self.value['state'] != 'healthy' and not self.navigating and self.successes >= required:
+            if (self.value['state'] != 'healthy' and not self.navigating and not self.foreign_document
+                    and self.successes >= required):
                 self.value.update(state='recovering', reason='HTTP 연결 복구 후 실제 탭의 문서 응답을 확인 중입니다.',
                                   next_action='표시용 탭의 주 문서 응답과 로드를 확인합니다.')
                 self._navigate(self.config.url)
@@ -491,9 +505,10 @@ class Supervisor:
             self.had_outage = True
             self.successes = 0
             self.value['consecutive_failures'] += 1
-            if self.value['state'] == 'healthy' and self.value['consecutive_failures'] >= FAILURES:
+            displaying = self.value['state'] == 'healthy' or self.foreign_document
+            if displaying and self.value['consecutive_failures'] >= FAILURES:
                 self._fallback(result.reason)
-            elif self.value['state'] != 'healthy' and not self.navigating:
+            elif not displaying and not self.navigating:
                 self.value.update(reason=result.reason, next_action='HTTP 연결을 자동으로 재확인합니다.')
         self._save()
 
@@ -506,6 +521,11 @@ class Supervisor:
                                   target_matches_config=False, reason='설정 안내 표시 중',
                                   next_action='화면 관리에서 사이트 주소를 저장하고 적용하세요.')
                 self._finish_control(True)
+                self._save()
+                return
+            if self.foreign_document:
+                self.navigating = False
+                self.deadline = None
                 self._save()
                 return
             if self.managed_navigation and self.observed_document_url:
@@ -699,10 +719,12 @@ class Supervisor:
                     raise CDPError('명시적 새로고침의 실제 주 문서를 확인하지 못했습니다.')
                 self.loader = loader
             if self.loader and params.get('loaderId') != self.loader:
-                if params.get('request', {}).get('url') not in self.allowed_reload_urls:
-                    raise CDPError('관리 탭이 설정한 주소와 다른 새 주 문서로 이동했습니다.')
                 if not isinstance(params.get('loaderId'), str) or not params['loaderId']:
                     raise CDPError('새 주 문서 이동의 식별자를 확인하지 못했습니다.')
+                if params.get('request', {}).get('url') in self.allowed_reload_urls:
+                    self.foreign_document = False
+                else:
+                    self._enter_foreign_document()
                 navigation = self.value['navigation']
                 navigation['browser_navigations'] += 1
                 initiator = params.get('initiator')
@@ -719,6 +741,12 @@ class Supervisor:
                 self.deadline = self.monotonic() + NAVIGATION_TIMEOUT
             if self.loader and params.get('loaderId') == self.loader:
                 self.request = params.get('requestId')
+                if not self.managed_navigation:
+                    # Judge a page-initiated move by where its redirects end.
+                    if params.get('request', {}).get('url') in self.allowed_reload_urls:
+                        self.foreign_document = False
+                    else:
+                        self._enter_foreign_document()
                 if self.managed_navigation and isinstance(params.get('request', {}).get('url'), str):
                     self.observed_document_url = params['request']['url']
         elif method == 'Network.responseReceived' and params.get('type') == 'Document' and params.get('frameId') == self.frame:
@@ -746,7 +774,22 @@ class Supervisor:
             frame = params.get('frame', {})
             if frame.get('id') == self.frame and not frame.get('parentId') and frame.get('url') != RECOVERY_URL:
                 if self.loader and frame.get('loaderId') != self.loader:
-                    raise CDPError('관리 탭이 예상한 문서 이동과 달라 제어 상태를 확인할 수 없습니다.')
+                    if not isinstance(frame.get('loaderId'), str) or not frame['loaderId']:
+                        raise CDPError('관리 탭이 예상한 문서 이동과 달라 제어 상태를 확인할 수 없습니다.')
+                    if self.managed_navigation and self.navigating:
+                        # An older document can commit while our own request is in
+                        # flight. The load deadline still guards that request.
+                        return
+                    # A document without a network request, such as back/forward
+                    # cache. Its HTTP response was never observed.
+                    self.loader, self.request = frame['loaderId'], None
+                    self.document_ok = self.loaded = self.navigating = False
+                    self.deadline = None
+                    self._enter_foreign_document()
+                    # The configured address is reopened by the next good probe.
+                    self.foreign_document = frame.get('url') not in self.allowed_reload_urls
+                    self._save()
+                    return
                 if self.managed_navigation and self.loader == frame.get('loaderId') and isinstance(frame.get('url'), str):
                     self.observed_document_url = frame['url']
 

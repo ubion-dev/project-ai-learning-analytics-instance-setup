@@ -119,7 +119,11 @@ def busy_jobs():
             fail('설치 작업 기록 경로가 심볼릭 링크입니다.')
         if not path.is_dir():
             continue
-        value = json.loads((path / 'result.json').read_text())
+        record = path / 'result.json'
+        if not record.exists() and not record.is_symlink():
+            # The record is written before a unit starts: this request never ran.
+            continue
+        value = json.loads(record.read_text())
         if value.get('state') not in {'queued', 'running'} or value.get('boot_id') != boot:
             continue
         if not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[a-f0-9]{8}', path.name):

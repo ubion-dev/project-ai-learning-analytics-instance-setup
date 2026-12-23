@@ -86,6 +86,15 @@ def document(supervisor, status=200, *, frame='main', type='Document', loader=No
     event(supervisor,'Page.lifecycleEvent',frameId=frame,loaderId=loader,name='load')
 
 
+def foreign(supervisor, status=200, *, loader='foreign', url='https://example.org/other'):
+    event(supervisor,'Network.requestWillBeSent',type='Document',frameId='main',loaderId=loader,
+          requestId=loader,request={'url':url})
+    event(supervisor,'Network.responseReceived',type='Document',frameId='main',loaderId=loader,response={'status':status,'url':url})
+    if status<400:
+        event(supervisor,'Page.frameNavigated',frame={'id':'main','loaderId':loader,'url':url})
+        event(supervisor,'Page.lifecycleEvent',frameId='main',loaderId=loader,name='load')
+
+
 def healthy(fixture):
     supervisor,http,clock,paths=fixture
     supervisor.start(); supervisor.probe(); supervisor.probe(); document(supervisor)
@@ -198,9 +207,10 @@ def test_verified_final_redirect_can_reload_without_restart_or_new_tab(fixture):
     assert supervisor.browser.navigations()==before
     assert supervisor.allowed_reload_urls=={supervisor.config.url,redirected}
     assert redirected not in health.state_path(supervisor.home).read_text()
-    with pytest.raises(cdp.CDPError):
-        event(supervisor,'Network.requestWillBeSent',type='Document',frameId='main',loaderId='unrelated',
-              requestId='other',request={'url':'https://example.com/unverified'})
+    event(supervisor,'Network.requestWillBeSent',type='Document',frameId='main',loaderId='unrelated',
+          requestId='other',request={'url':'https://example.com/unverified'})
+    assert supervisor.value['state']=='recovering' and not supervisor.value['target_matches_config']
+    assert supervisor.allowed_reload_urls=={supervisor.config.url,redirected}
 
 
 def test_subresource_url_cannot_become_an_allowed_main_document(fixture):
@@ -210,9 +220,10 @@ def test_subresource_url_cannot_become_an_allowed_main_document(fixture):
           response={'status':200,'url':'https://example.com/image'})
     document(supervisor)
     assert supervisor.allowed_reload_urls=={supervisor.config.url}
-    with pytest.raises(cdp.CDPError):
-        event(supervisor,'Network.requestWillBeSent',type='Document',frameId='main',loaderId='new',
-              requestId='other',request={'url':'https://example.com/image'})
+    event(supervisor,'Network.requestWillBeSent',type='Document',frameId='main',loaderId='new',
+          requestId='other',request={'url':'https://example.com/image'})
+    assert supervisor.value['state']=='recovering' and not supervisor.value['target_matches_config']
+    assert supervisor.allowed_reload_urls=={supervisor.config.url}
 
 
 def test_site_initiated_reload_document_error_is_observed(fixture):
@@ -223,9 +234,8 @@ def test_site_initiated_reload_document_error_is_observed(fixture):
 
 def test_unexpected_target_or_navigation_is_not_reported_healthy(fixture):
     supervisor,_,_,_=healthy(fixture)
-    with pytest.raises(cdp.CDPError):
-        event(supervisor,'Network.requestWillBeSent',type='Document',frameId='main',loaderId='foreign',
-              requestId='wrong',request={'url':'https://example.org/other'})
+    foreign(supervisor)
+    assert supervisor.value['state']!='healthy' and not supervisor.value['target_matches_config']
     with pytest.raises(cdp.CDPError):
         supervisor.event({'method':'Target.targetDestroyed','params':{'targetId':'owned'}})
 
@@ -493,3 +503,81 @@ def test_relaunch_request_ends_the_run_non_zero_for_systemd_restart(fixture):
     assert supervisor.run()==1
     assert supervisor.value['state']=='failed' and '다시 시작' in supervisor.value['reason']
     assert supervisor.browser.closed
+
+
+def test_site_initiated_other_document_stays_on_screen_without_healthy_claim(fixture):
+    supervisor,_,clock,paths=healthy(fixture)
+    before=list(supervisor.browser.navigations())
+    foreign(supervisor)
+    for _ in range(6): supervisor.probe()
+    assert supervisor.browser.navigations()==before and not supervisor.browser.closed
+    assert supervisor.deadline is None and not supervisor.navigating
+    value=health.read_health(supervisor.home,paths,os.getpid(),supervisor.config.url,now=clock.now)
+    assert value['state']=='recovering' and value['target_matches_config'] is False
+    assert '다른 문서' in value['reason'] and 'example.org' not in health.state_path(supervisor.home).read_text()
+
+
+def test_site_moving_before_first_load_does_not_stop_or_reload_chrome(fixture):
+    supervisor,_,_,_=fixture
+    supervisor.start(); supervisor.probe()
+    foreign(supervisor)
+    for _ in range(4): supervisor.probe()
+    assert supervisor.browser.navigations()==[supervisor.config.url]
+    assert supervisor.value['state']=='recovering'
+
+
+def test_return_from_other_document_to_configured_address_is_healthy_again(fixture):
+    supervisor,_,_,_=healthy(fixture)
+    foreign(supervisor)
+    document(supervisor,loader='returned')
+    assert supervisor.value['state']=='healthy' and supervisor.value['target_matches_config']
+
+
+def test_error_of_other_document_or_configured_site_still_recovers(fixture):
+    supervisor,http,_,_=healthy(fixture)
+    foreign(supervisor,503)
+    assert supervisor.browser.navigations()[-1]==health.RECOVERY_URL
+    supervisor.probe(); supervisor.probe()
+    assert supervisor.browser.navigations()[-1]==supervisor.config.url
+    document(supervisor); assert supervisor.value['state']=='healthy'
+    foreign(supervisor,loader='foreign-2')
+    http.status=503
+    for _ in range(3): supervisor.probe()
+    assert supervisor.browser.navigations()[-1]==health.RECOVERY_URL
+
+
+@pytest.mark.parametrize('same_address',[True,False])
+def test_cached_document_without_request_is_unverified_not_fatal(fixture,same_address):
+    supervisor,_,_,_=healthy(fixture)
+    before=list(supervisor.browser.navigations())
+    url=supervisor.config.url if same_address else 'https://example.org/other'
+    event(supervisor,'Page.frameNavigated',frame={'id':'main','loaderId':'cached','url':url})
+    event(supervisor,'Page.lifecycleEvent',frameId='main',loaderId='cached',name='load')
+    assert supervisor.value['state']=='recovering'
+    supervisor.probe()
+    # Only the configured address is reopened to verify its real response.
+    assert supervisor.browser.navigations()==before+([url] if same_address else [])
+
+
+def test_explicit_refresh_ending_on_other_document_is_not_completed(fixture):
+    supervisor,_,_,_=healthy(fixture)
+    supervisor._control={'nonce':'n','deployment_seq':None,'expected_build_id':None}
+    supervisor._navigate(supervisor.config.url)
+    foreign(supervisor)
+    assert supervisor.value['control']['state']=='failed' and supervisor._control is None
+
+
+@pytest.mark.parametrize('first,last,state',[
+    ('https://example.org/sso','https://example.com/display','healthy'),
+    ('https://example.com/display','https://example.org/login','recovering')])
+def test_page_initiated_redirect_is_judged_by_its_final_address(fixture,first,last,state):
+    supervisor,_,_,_=healthy(fixture)
+    for url,extra in ((first,{}),(last,{'redirectResponse':{'status':302}})):
+        event(supervisor,'Network.requestWillBeSent',type='Document',frameId='main',loaderId='moved',
+              requestId='moved',request={'url':url},**extra)
+    event(supervisor,'Network.responseReceived',type='Document',frameId='main',loaderId='moved',response={'status':200,'url':last})
+    event(supervisor,'Page.frameNavigated',frame={'id':'main','loaderId':'moved','url':last})
+    event(supervisor,'Page.lifecycleEvent',frameId='main',loaderId='moved',name='load')
+    assert supervisor.value['state']==state
+    assert supervisor.value['target_matches_config'] is (state=='healthy')
+    assert supervisor.allowed_reload_urls=={supervisor.config.url}

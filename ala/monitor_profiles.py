@@ -84,10 +84,18 @@ class Profiles:
             raise ValueError('모니터 배치 복원 기록을 확인하지 못했습니다.')
         return value
 
-    def note(self, key, state, reason, operation_id=None):
+    def note(self, key, state, reason, operation_id=None, connection=None):
         self.runtime._safe(self.attempt_path)
         protected_directory(self.base)
-        atomic_json(self.attempt_path, {'key': key, 'state': state, 'reason': reason, 'operation_id': operation_id})
+        value = {'key': key, 'state': state, 'reason': reason, 'operation_id': operation_id}
+        if connection is not None:
+            value['connection'] = connection
+        atomic_json(self.attempt_path, value)
+
+
+def connection_digest(settings):
+    """Identify the attached monitors only, never a layout a person can edit."""
+    return digest({o['id']: o['hardware_key'] for o in settings['outputs']})
 
 
 def candidate(settings, plan, user):
@@ -232,8 +240,13 @@ def restore(*, release=None, paths=None, host=None, retry=False):
         return {'state': 'pending', 'reason': '활성·잠금 해제 GNOME 세션과 모드 정보를 기다립니다.'}
     key = digest([boot_id(profiles.paths), session, digest(profile)])
     attempt = profiles.attempt()
+    connection = connection_digest(settings)
     if attempt and attempt['key'] == key and not retry:
-        return attempt
+        # Only a profile that was never applied in this login may be tried again,
+        # and only after a monitor was attached or detached. An applied layout and
+        # one changed by a person with the same monitors are left alone.
+        if attempt['state'] != 'blocked' or attempt.get('connection') in (None, connection):
+            return attempt
     with change_lock(profiles.paths):
         if profiles.read() != profile:
             raise RuntimeError('저장 프로필이 변경됐습니다. 다시 조회하세요.')
@@ -241,7 +254,8 @@ def restore(*, release=None, paths=None, host=None, retry=False):
             request = request_for(settings, profile, config.user)
             plan = build_plan(settings, request)
         except (ValueError, KeyError):
-            profiles.note(key, 'blocked', '계정·연결·모드·배율을 다시 확인하세요. 저장 배치를 자동 적용하지 않았습니다.')
+            profiles.note(key, 'blocked', '계정·연결·모드·배율을 다시 확인하세요. 저장 배치를 자동 적용하지 않았습니다.',
+                          connection=connection)
             return profiles.attempt()
         if change._signature(settings) == change._planned(plan):
             profiles.note(key, 'applied', '현재 배치가 저장 프로필과 일치합니다.')
