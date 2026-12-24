@@ -12,6 +12,10 @@ import subprocess
 import sys
 
 
+# systemd가 DynamicUser= 서비스에만 배정하는 UID. 서비스가 도는 동안만 있고 홈이 '/'라 사용자가 아니다.
+SYSTEMD_DYNAMIC_UIDS = range(61184, 65520)
+
+
 class InspectionError(RuntimeError):
     pass
 
@@ -40,7 +44,8 @@ def local_accounts():
         storage = home / '.local/share/containers'
         settings = home / '.config/containers'
         if (account.pw_uid == 0 or
-                (account.pw_uid >= 1000 and account.pw_uid != 65534 and home.is_dir()) or
+                (account.pw_uid >= 1000 and account.pw_uid != 65534 and
+                 account.pw_uid not in SYSTEMD_DYNAMIC_UIDS and home.is_dir()) or
                 storage.exists() or settings.exists()):
             accounts.append(account)
     return sorted(accounts, key=lambda account: (account.pw_uid, account.pw_name))

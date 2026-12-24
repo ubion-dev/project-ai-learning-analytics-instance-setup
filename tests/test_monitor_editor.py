@@ -211,7 +211,10 @@ def test_direct_tui_monitor_entry_opens_editor_read_only():
         async with app.run_test(size=(80, 24)) as pilot:
             await pilot.pause()
             controls = app.query_one(MonitorControls)
-            assert len(app.screen_stack) == 1 and controls.draft
+            # The editor loads in a background worker; one pause does not wait for it.
+            async with asyncio.timeout(10):
+                while not controls.draft: await pilot.pause(0.01)
+            assert len(app.screen_stack) == 1
             assert service.monitors.calls == [('monitor-layout-status', None), ('monitor-layout-state', None)]
             await pilot.press('escape'); await pilot.pause()
             assert not controls.display
