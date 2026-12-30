@@ -119,6 +119,16 @@ def test_usage_accounts_include_high_uid_and_system_storage_owner(monkeypatch, t
 
 
 
+def test_running_systemd_dynamic_user_is_not_a_podman_user(monkeypatch, tmp_path):
+    storage = tmp_path / 'storage'
+    (storage / '.local/share/containers').mkdir(parents=True)
+    accounts = [SimpleNamespace(pw_name=name, pw_uid=uid, pw_dir=str(home)) for name, uid, home in (
+        ('root', 0, tmp_path), ('below', 61183, tmp_path), ('first', 61184, tmp_path), ('tunnel', 64869, tmp_path),
+        ('last', 65519, tmp_path), ('above', 65520, tmp_path), ('with-storage', 64870, storage))]
+    monkeypatch.setattr(cleanup.pwd, 'getpwall', lambda: accounts)
+    assert {a.pw_name for a in cleanup.local_accounts()} == {'root', 'below', 'above', 'with-storage'}
+
+
 def test_other_setup_packages_do_not_invalidate_approved_removal(base):
     plan = cleanup.run()
     base.packages.append(Package('setup-prerequisite'))
