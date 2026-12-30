@@ -1,0 +1,6 @@
+# 이 리포의 브랜치 · 배포 규칙
+# main 하나 + PR로 둔다. 자동화 도구는 PR까지만 만들고, main 머지는 사람이 한다.
+version: 1
+branches: { main: main }
+needs: {}
+merge_by: { main: human }
